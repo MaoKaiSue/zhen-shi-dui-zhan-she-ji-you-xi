@@ -2,6 +2,7 @@ import { Component, Suspense, lazy, useCallback, useEffect, useMemo, useRef, use
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim, bytesToBase64, useSpaceViewer } from "./platform";
 import { api, type ApiResponse } from "./api";
+import { currentAim, preloadPersonDetector, usePersonDetection } from "./personDetect";
 
 // The 3D gun (three.js) is by far the heaviest code in the app. Load it only
 // when a battle/practice screen actually needs it, so the home screen opens
@@ -2111,7 +2112,7 @@ function Home({
         <h2 className="hud-font text-base font-bold text-[var(--text)]">玩法</h2>
         <p>1. 房主建立房間，把「房間代碼＋密碼」告訴朋友，大家同時輸入連線（最多 16 人，每隊 8 人）。</p>
         <p>2. 在大廳選槍（短槍／步槍／機槍各 5 款，子彈無限），全員按 OK 後倒數 5 秒開戰。</p>
-        <p>3. 開戰後按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：把準星對準敵人按住開火。系統用 GPS 位置＋羅盤方向判定命中，準星精準對準就是爆頭、一擊陣亡。</p>
+        <p>3. 開戰後按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：畫面會框出偵測到的人，把準星對準敵人身體按住開火就命中扣血，對準頭部圈圈就是爆頭、一擊陣亡。人物偵測在手機本機運作、影像不上傳；它分不清敵我與身分，打中誰由 GPS 方向輔助分辨（人多時請靠衣服顏色認隊友，別對隊友開槍）。偵測載入失敗時會自動退回 GPS＋羅盤判定。</p>
         <p>4. 每人 100 點血，你只能看到自己的血條，看不到敵人的。畫面上方顯示兩隊生存人數；一隊全滅或時間到生存多的一隊獲勝。</p>
         <p>5. 室內 GPS 不準時，中彈的人可按「申報中彈」誠實回報身體或爆頭。</p>
         <p>6. 🎙️ 同隊語音：在房間大廳開啟「隊伍語音」並允許麥克風，就能邊打邊跟隊友喊話，敵隊聽不到。不需同一個 Wi-Fi，戶外各自用行動數據（或有人分享熱點）也能通話。槍聲是真實錄音，遠處的槍聲會依距離變小聲、變悶，還能聽出方向。</p>
@@ -2192,6 +2193,14 @@ function Room({ code, playerId, initial, onLeave }: {
 
   const { videoRef, cameraOn, cameraError } = useCamera(inBattle);
   const sensors = useSensors(inBattle);
+  // 人物偵測模型在大廳就背景預載，開戰時直接可用，不佔戰鬥時間。
+  useEffect(() => {
+    preloadPersonDetector();
+  }, []);
+  const detect = usePersonDetection(
+    room.status === "countdown" || room.status === "playing",
+    videoRef,
+  );
   const [zoom, setZoom] = useState(1);
   const [flash, setFlash] = useState(false);
   const [recoil, setRecoil] = useState(0);
@@ -2267,8 +2276,18 @@ function Room({ code, playerId, initial, onLeave }: {
     setRecoil(7);
     setTimeout(() => { setFlash(false); setRecoil(0); }, 70);
     const pos = sensors.posRef.current;
+    // 準星當下對著偵測到的人就把結果一起送出，伺服器直接判定命中扣血；
+    // 沒對到人則不送，退回 GPS＋羅盤判定。
+    const detected = currentAim(detect.aimRef);
     void api
-      .fire({ code, playerId, lat: pos.lat, lng: pos.lng, heading: pos.heading })
+      .fire({
+        code,
+        playerId,
+        lat: pos.lat,
+        lng: pos.lng,
+        heading: pos.heading,
+        ...(detected ? { detected } : {}),
+      })
       .then((r) => {
         if (r.result === "hit" || r.result === "kill" || r.result === "headshot") {
           setHitmark(r.result === "hit" ? "hit" : "kill");
@@ -2283,12 +2302,18 @@ function Room({ code, playerId, initial, onLeave }: {
             r.result === "hit" ? "#fde68a" : "#f87171",
           );
           void queryClient.invalidateQueries({ queryKey: ["room", code] });
+        } else if (r.result === "friendly") {
+          pushPopup(`那是隊友 ${r.targetName ?? ""}，別開槍！`, "#4ade80");
         } else if (r.result === "noPosition") {
-          setNotice("定位或羅盤未就緒，無法判定命中——請開啟定位，或用「申報中彈」玩法");
+          setNotice(
+            detect.status === "ready"
+              ? "準星沒對到人，且定位/羅盤未就緒——把準星對準畫面框出的人再開火"
+              : "人物偵測未啟用、定位或羅盤未就緒，無法判定命中——請開啟定位，或用「申報中彈」玩法",
+          );
         }
       })
       .catch(() => {});
-  }, [room.status, me?.alive, weapon, sensors.posRef, code, playerId, pushPopup, queryClient]);
+  }, [room.status, me?.alive, weapon, sensors.posRef, detect.aimRef, detect.status, code, playerId, pushPopup, queryClient]);
 
   useEffect(() => {
     const t = setInterval(() => {
@@ -2471,6 +2496,9 @@ function Room({ code, playerId, initial, onLeave }: {
                 ? `等大家都按 OK（${readyCount}/${state.players.length}），全員就緒自動倒數 5 秒`
                 : "全員就緒，準備倒數！"}
         </p>
+        <p className="mt-1 text-center text-xs text-[var(--dim)]">
+          👁 人物偵測模型已在背景載入：開戰後畫面會框出人，準星對準身體就命中、對準頭部爆頭（影像只在手機本機處理）。
+        </p>
 
         {state.events.length > 0 && (
           <div className="mt-5 rounded-2xl border border-[var(--border)] bg-black/30 p-3 text-sm text-[var(--dim)]">
@@ -2496,6 +2524,12 @@ function Room({ code, playerId, initial, onLeave }: {
     <div className="battle-root fixed inset-0 overflow-hidden select-none">
       <CameraFeed videoRef={videoRef} zoom={zoom} label="手機鏡頭瞄準畫面" />
       <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/55" />
+      {/* 人物偵測框：框出畫面中的人與頭部區，準星對到會變色 */}
+      <canvas
+        ref={detect.canvasRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
       {hurtFlash > 0 && <div key={hurtFlash} className="flash-red pointer-events-none absolute inset-0 bg-red-600/60" />}
       {!me.alive && room.status === "playing" && <div className="pointer-events-none absolute inset-0 bg-black/55 grayscale" />}
 
@@ -2518,10 +2552,34 @@ function Room({ code, playerId, initial, onLeave }: {
             <span className="hud-font text-sm font-bold text-[#fdba74]"> 橘隊</span>
           </div>
         </div>
-        <div className="mx-auto mt-1 flex max-w-2xl items-center justify-between px-3 text-[11px] text-white/85">
+        <div className="mx-auto mt-1 flex max-w-2xl flex-wrap items-center justify-between gap-1 px-3 text-[11px] text-white/85">
           <span className="rounded bg-black/55 px-2 py-0.5">
             {sensors.hasGps ? "📍 GPS 已定位" : "📍 GPS 未定位"} · {sensors.hasCompass ? "🧭 羅盤 OK" : "🧭 羅盤未就緒"}
           </span>
+          <span
+            className={`rounded px-2 py-0.5 font-bold ${
+              detect.status === "ready"
+                ? "bg-sky-600/80 text-white"
+                : detect.status === "error"
+                  ? "bg-red-700/85 text-white"
+                  : "bg-black/55"
+            }`}
+          >
+            {detect.status === "ready"
+              ? `👁 人物偵測中（畫面 ${detect.peopleCount} 人）`
+              : detect.status === "error"
+                ? "👁 人物偵測載入失敗，用 GPS 判定"
+                : "👁 人物偵測載入中…"}
+          </span>
+          {detect.status === "error" && (
+            <button
+              type="button"
+              onClick={detect.retry}
+              className="rounded bg-amber-400 px-2 py-0.5 font-bold text-black [min-height:0]"
+            >
+              重試偵測
+            </button>
+          )}
           <span className="rounded bg-black/55 px-2 py-0.5">{room.code} · {state.players.length} 人</span>
         </div>
         {!sensors.hasCompass && (
@@ -2545,24 +2603,55 @@ function Room({ code, playerId, initial, onLeave }: {
         📱 橫放手機，視野更寬
       </p>
 
-      {/* crosshair */}
+      {/* crosshair：對到人體變橘、對到頭部變紅 */}
       <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2" aria-hidden="true">
         <div className="crosshair-box relative h-28 w-28">
-          <span className="absolute top-0 left-0 h-6 w-6 border-t-[3px] border-l-[3px] border-white/90" />
-          <span className="absolute top-0 right-0 h-6 w-6 border-t-[3px] border-r-[3px] border-white/90" />
-          <span className="absolute bottom-0 left-0 h-6 w-6 border-b-[3px] border-l-[3px] border-white/90" />
-          <span className="absolute right-0 bottom-0 h-6 w-6 border-r-[3px] border-b-[3px] border-white/90" />
-          <span className="absolute top-1/2 left-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-red-500" />
-          <span className="absolute top-1/2 left-[18%] h-[2px] w-4 -translate-y-1/2 bg-white/90" />
-          <span className="absolute top-1/2 right-[18%] h-[2px] w-4 -translate-y-1/2 bg-white/90" />
-          <span className="absolute top-[18%] left-1/2 h-4 w-[2px] -translate-x-1/2 bg-white/90" />
-          <span className="absolute bottom-[18%] left-1/2 h-4 w-[2px] -translate-x-1/2 bg-white/90" />
+          {(() => {
+            const crossCls =
+              detect.aimZone === "head"
+                ? "border-red-500"
+                : detect.aimZone === "body"
+                  ? "border-amber-400"
+                  : "border-white/90";
+            const tickCls =
+              detect.aimZone === "head"
+                ? "bg-red-500"
+                : detect.aimZone === "body"
+                  ? "bg-amber-400"
+                  : "bg-white/90";
+            return (
+              <>
+                <span className={`absolute top-0 left-0 h-6 w-6 border-t-[3px] border-l-[3px] ${crossCls}`} />
+                <span className={`absolute top-0 right-0 h-6 w-6 border-t-[3px] border-r-[3px] ${crossCls}`} />
+                <span className={`absolute bottom-0 left-0 h-6 w-6 border-b-[3px] border-l-[3px] ${crossCls}`} />
+                <span className={`absolute right-0 bottom-0 h-6 w-6 border-r-[3px] border-b-[3px] ${crossCls}`} />
+                <span className={`absolute top-1/2 left-[18%] h-[2px] w-4 -translate-y-1/2 ${tickCls}`} />
+                <span className={`absolute top-1/2 right-[18%] h-[2px] w-4 -translate-y-1/2 ${tickCls}`} />
+                <span className={`absolute top-[18%] left-1/2 h-4 w-[2px] -translate-x-1/2 ${tickCls}`} />
+                <span className={`absolute bottom-[18%] left-1/2 h-4 w-[2px] -translate-x-1/2 ${tickCls}`} />
+              </>
+            );
+          })()}
+          <span
+            className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-red-500 ${
+              detect.aimZone ? "h-2.5 w-2.5" : "h-1.5 w-1.5"
+            }`}
+          />
           {hitmark && (
             <span className={`absolute inset-0 flex items-center justify-center text-5xl font-black ${hitmark === "kill" ? "text-red-500" : "text-amber-300"}`}>
               ✕
             </span>
           )}
         </div>
+        {detect.aimZone && room.status === "playing" && me.alive && (
+          <p
+            className={`hud-font mt-1 text-center text-sm font-black drop-shadow-[0_1px_4px_rgba(0,0,0,0.9)] ${
+              detect.aimZone === "head" ? "text-red-400" : "text-amber-300"
+            }`}
+          >
+            {detect.aimZone === "head" ? "爆頭區！開火" : "鎖定人體，開火"}
+          </p>
+        )}
       </div>
 
       {/* damage popups */}
@@ -2780,6 +2869,11 @@ function Practice({ onExit }: { onExit: () => void }) {
   const [started, setStarted] = useState(false);
   const weapon = weaponById(weaponId);
   const { videoRef, cameraOn, cameraError } = useCamera(started);
+  // 練習模式也開人物偵測：一個人就能先測準星對到真人有沒有鎖定。
+  useEffect(() => {
+    preloadPersonDetector();
+  }, []);
+  const detect = usePersonDetection(started, videoRef);
   const [targets, setTargets] = useState<Target[]>([]);
   const [score, setScore] = useState({ shots: 0, hits: 0, kills: 0, headshots: 0, deaths: 0 });
   const [playerHp, setPlayerHp] = useState(100);
@@ -3046,6 +3140,17 @@ function Practice({ onExit }: { onExit: () => void }) {
     setRecoil(7);
     setTimeout(() => { setFlash(false); setRecoil(0); }, 70);
     setScore((s) => ({ ...s, shots: s.shots + 1 }));
+    // 準星對到真人（人物偵測）也算命中，讓玩家能單人驗證偵測有沒有作用。
+    const personAim = currentAim(detect.aimRef);
+    if (personAim) {
+      setHitmark(personAim === "head" ? "kill" : "hit");
+      setTimeout(() => setHitmark(""), 260);
+      playTone(personAim === "head" ? 1320 : 990, 0.11, 0.22);
+      pushPopup(
+        personAim === "head" ? "偵測命中：爆頭！" : `偵測命中人體 +${weapon.damage}`,
+        personAim === "head" ? "#f87171" : "#fde68a",
+      );
+    }
     const cx = effW() / 2;
     const cy = effH() / 2;
     // Generous hit zones (a bit larger than the silhouette) so a shot that
@@ -3084,7 +3189,7 @@ function Practice({ onExit }: { onExit: () => void }) {
         ? prev.filter((p) => p.id !== t.id)
         : prev.map((p) => (p.id === t.id ? { ...p, hp: hpLeft, hitAt: now } : p)),
     );
-  }, [weapon, targetCenter, pushPopup]);
+  }, [weapon, targetCenter, pushPopup, detect.aimRef]);
 
   useEffect(() => {
     if (!started) return;
@@ -3151,6 +3256,7 @@ function Practice({ onExit }: { onExit: () => void }) {
             建議把手機橫放。敵人會出現在鏡頭畫面裡：<b className="text-[var(--text)]">拖動畫面</b>把敵人拉進準星，或
             <b className="text-[var(--text)]">轉動手機</b>瞄準，按住開火連射；打中頭部直接爆頭。敵人也會還擊，注意自己的血條！
             陀螺儀不是測試版限制，但需要手機授權動作感測；開始後畫面上方會顯示陀螺儀是否已啟用，沒啟用時拖動瞄準照常可用。
+            練習也開了人物偵測：把鏡頭對著真人，畫面會框出人，準星對到身體／頭部開火會顯示偵測命中，可先單人驗證。
           </p>
         </div>
         <LandscapeButton
@@ -3173,7 +3279,13 @@ function Practice({ onExit }: { onExit: () => void }) {
   }
 
   const now = Date.now();
-  const crossCls = locked ? "border-red-500" : "border-white/90";
+  const personLocked = detect.aimZone !== null;
+  const crossCls =
+    locked || detect.aimZone === "head"
+      ? "border-red-500"
+      : detect.aimZone === "body"
+        ? "border-amber-400"
+        : "border-white/90";
 
   return (
     <div
@@ -3209,6 +3321,11 @@ function Practice({ onExit }: { onExit: () => void }) {
     >
       <CameraFeed videoRef={videoRef} label="練習瞄準畫面" />
       <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/55" />
+      <canvas
+        ref={detect.canvasRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 h-full w-full"
+      />
       {hurtFlash > 0 && <div key={hurtFlash} className="flash-red pointer-events-none absolute inset-0 bg-red-600/60" />}
 
       {/* World layer: aiming translates this div directly (see applyAim),
@@ -3285,6 +3402,30 @@ function Practice({ onExit }: { onExit: () => void }) {
               啟用陀螺儀
             </button>
           )}
+          <span
+            className={`rounded px-2 py-0.5 text-[11px] font-bold ${
+              detect.status === "ready"
+                ? "bg-sky-600/80 text-white"
+                : detect.status === "error"
+                  ? "bg-red-700/85 text-white"
+                  : "bg-black/60 text-white/90"
+            }`}
+          >
+            {detect.status === "ready"
+              ? `👁 人物偵測中（畫面 ${detect.peopleCount} 人）`
+              : detect.status === "error"
+                ? "👁 人物偵測載入失敗"
+                : "👁 人物偵測載入中…"}
+          </span>
+          {detect.status === "error" && (
+            <button
+              type="button"
+              onClick={detect.retry}
+              className="clip-tag bg-amber-400 px-3 py-1.5 text-xs font-bold text-black"
+            >
+              重試偵測
+            </button>
+          )}
         </div>
       </div>
 
@@ -3308,7 +3449,19 @@ function Practice({ onExit }: { onExit: () => void }) {
             <span className={`absolute inset-0 flex items-center justify-center text-5xl font-black ${hitmark === "kill" ? "text-red-500" : "text-amber-300"}`}>✕</span>
           )}
         </div>
-        {locked && <p className="hud-font mt-1 text-center text-sm font-black text-red-400">鎖定！開火</p>}
+        {(locked || personLocked) && (
+          <p
+            className={`hud-font mt-1 text-center text-sm font-black ${
+              detect.aimZone === "body" && !locked ? "text-amber-300" : "text-red-400"
+            }`}
+          >
+            {detect.aimZone === "head"
+              ? "爆頭區！開火"
+              : detect.aimZone === "body"
+                ? "鎖定人體，開火"
+                : "鎖定！開火"}
+          </p>
+        )}
       </div>
 
       <div className="pointer-events-none absolute top-[38%] left-1/2 -translate-x-1/2 text-center" aria-live="polite">

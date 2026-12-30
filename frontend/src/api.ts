@@ -55,7 +55,7 @@ export interface RoomState {
 }
 
 interface FireResult {
-  result: "hit" | "headshot" | "kill" | "miss" | "noPosition" | "tooFast" | "notPlaying" | "dead";
+  result: "hit" | "headshot" | "kill" | "miss" | "friendly" | "noPosition" | "tooFast" | "notPlaying" | "dead";
   damage: number;
   targetName: string | null;
   distanceM: number | null;
@@ -105,6 +105,8 @@ export interface Api {
     lat: number | null;
     lng: number | null;
     heading: number | null;
+    // 手機本機人物偵測：準星對著頭部/身體時才送，伺服器直接判定命中。
+    detected?: "head" | "body";
   }): Promise<FireResult>;
   reportHit(args: {
     code: string;

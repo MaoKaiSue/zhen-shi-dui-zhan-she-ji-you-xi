@@ -445,6 +445,56 @@ const actions = {
     // 記錄這一槍：讓中彈申報能歸因、其他手機能聽到遠處槍聲。
     room.events = room.events.filter((e) => e.kind !== "shot" || e.createdAt >= now - 10000);
     addEvent(room, "shot", me.id);
+    // 人物偵測命中：手機本機偵測到準星對著畫面裡的人（detected=head/body），
+    // 這一槍一定打中扣血。GPS＋羅盤只用來分辨打中哪一位敵人，並避免把
+    // 明顯對準的隊友當敵人打。沒有定位時，剩一位敵人就是他，多人取第一位。
+    if (args.detected === "head" || args.detected === "body") {
+      const players = playersOf(room);
+      const enemies = players.filter((p) => p.team !== me.team && p.alive === 1);
+      if (enemies.length === 0) return { result: "miss", ...miss };
+      let bestEnemy = null;
+      let bestTeammate = null;
+      if (lat !== null && lng !== null && heading !== null) {
+        for (const p of players) {
+          if (p.id === me.id || p.alive !== 1) continue;
+          if (p.lat === null || p.lng === null || p.posAt === null) continue;
+          if (now - p.posAt > 20000) continue;
+          const dist = distanceM(lat, lng, p.lat, p.lng);
+          if (dist < 1) continue;
+          const diff = angleDiff(heading, bearingDeg(lat, lng, p.lat, p.lng));
+          if (p.team !== me.team) {
+            if (!bestEnemy || diff < bestEnemy.diff) bestEnemy = { target: p, diff, dist };
+          } else if (!bestTeammate || diff < bestTeammate.diff) {
+            bestTeammate = { target: p, diff, dist };
+          }
+        }
+      }
+      if (
+        bestTeammate &&
+        bestTeammate.diff <= 12 &&
+        (!bestEnemy || bestTeammate.diff + 8 < bestEnemy.diff)
+      ) {
+        return {
+          result: "friendly",
+          damage: 0,
+          targetName: bestTeammate.target.name,
+          distanceM: Math.round(bestTeammate.dist),
+        };
+      }
+      const target = bestEnemy?.target ?? enemies[0];
+      const headshot = args.detected === "head";
+      const damage = headshot ? 100 : weapon.damage;
+      const { killed } = applyDamage(room, me, target, damage, headshot);
+      advanceState(room);
+      return {
+        result: headshot ? "headshot" : killed ? "kill" : "hit",
+        damage,
+        targetName: target.name,
+        distanceM: bestEnemy ? Math.round(bestEnemy.dist) : null,
+      };
+    }
+    if (args.detected !== undefined) fail("偵測資料格式錯誤");
+    // 沒偵測到人（或偵測未啟用）：原本的 GPS＋羅盤判定當備援。
     if (lat === null || lng === null || heading === null) return { result: "noPosition", ...miss };
     let best = null;
     for (const p of playersOf(room)) {
