@@ -1,0 +1,1 @@
+{"description":"真實對戰射擊遊戲房間/語音伺服器（Render 免費版，零依賴）","engines":{"node":">=18"},"name":"zhen-shi-dui-zhan-she-ji-you-xi-server","private":true,"scripts":{"start":"node server.mjs"},"type":"module","version":"1.0.0"}

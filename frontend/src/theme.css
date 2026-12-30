@@ -1,0 +1,177 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+}
+
+:root {
+  color-scheme: dark;
+  --bg: #0b0f14;
+  --surface: #141c26;
+  --text: #eef4fa;
+  --dim: #93a5b8;
+  --border: #2a3746;
+  --accent: #38bdf8;
+  --on-accent: #04121d;
+  --radius: 10px;
+  --space-surface: var(--surface);
+  --space-surface-alt: #1c2735;
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+  --blue: #38bdf8;
+  --orange: #fb923c;
+  --danger: #ef4444;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, "PingFang TC", "Microsoft JhengHei", sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior: none;
+}
+
+.hud-font {
+  font-family: "Arial Narrow", "PingFang TC", "Microsoft JhengHei", sans-serif;
+  letter-spacing: 0.04em;
+}
+
+.clip-tag {
+  clip-path: polygon(10px 0, 100% 0, 100% calc(100% - 10px), calc(100% - 10px) 100%, 0 100%, 0 10px);
+}
+
+@keyframes pop-damage {
+  0% { transform: translateY(0) scale(1.25); opacity: 1; }
+  100% { transform: translateY(-56px) scale(1); opacity: 0; }
+}
+.pop-damage { animation: pop-damage 0.9s ease-out forwards; }
+
+@keyframes flash-red {
+  0% { opacity: 0.55; }
+  100% { opacity: 0; }
+}
+.flash-red { animation: flash-red 0.5s ease-out forwards; }
+
+@keyframes pulse-ring {
+  0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55); }
+  100% { box-shadow: 0 0 0 18px rgba(56, 189, 248, 0); }
+}
+.pulse-ring { animation: pulse-ring 1.2s ease-out infinite; }
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2.5rem;
+  }
+}
+
+@keyframes target-hit {
+  0% { filter: brightness(2.4) saturate(0.2); }
+  100% { filter: none; }
+}
+.target-hit { animation: target-hit 0.18s ease-out; }
+
+/* "Rotate your phone" hint: only while held in portrait. */
+.portrait-hint { display: none; }
+@media (orientation: portrait) {
+  .portrait-hint { display: block; }
+}
+
+/* Landscape phones are wide but short: shrink the battle HUD so the
+   crosshair, gun and fire button all fit without covering the view. */
+@media (orientation: landscape) and (max-height: 540px) {
+  .battle-root .battle-gun {
+    width: min(58vw, 500px);
+    height: 70vh;
+  }
+  .battle-root .fire-btn {
+    width: 92px;
+    height: 92px;
+  }
+  .battle-root .crosshair-box {
+    width: 84px;
+    height: 84px;
+  }
+  .battle-root .score-num {
+    font-size: 1.35rem;
+    line-height: 1.6rem;
+  }
+  .battle-root .bottom-hud {
+    padding-bottom: 0.5rem;
+  }
+}
+
+/* Battle surface is never pure black: if the camera feed is still loading
+   or was denied, the HUD sits on a dim gradient instead of a black void. */
+.battle-root {
+  background: radial-gradient(120% 90% at 50% 35%, #22344a 0%, #101a26 55%, #0b0f14 100%);
+}
+
+/* Simulated landscape (see App.tsx): the whole UI is rotated 90 degrees in
+   a portrait viewport, so viewport-unit sizing and the real-landscape
+   media query above don't apply. Mirror the landscape HUD sizing here
+   with container-relative units, and hide the rotate hint. */
+.fake-landscape .battle-root .battle-gun {
+  width: min(58%, 500px);
+  height: 70%;
+}
+.fake-landscape .battle-root .fire-btn {
+  width: 92px;
+  height: 92px;
+}
+.fake-landscape .battle-root .crosshair-box {
+  width: 84px;
+  height: 84px;
+}
+.fake-landscape .battle-root .score-num {
+  font-size: 1.35rem;
+  line-height: 1.6rem;
+}
+.fake-landscape .battle-root .bottom-hud {
+  padding-bottom: 0.5rem;
+}
+.fake-landscape .portrait-hint {
+  display: none !important;
+}
+.fake-landscape .min-h-screen {
+  min-height: 100%;
+}
+.fake-landscape .weapon-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.fake-landscape .pt-safe {
+  padding-top: 0.5rem;
+}
+.fake-landscape .pb-safe {
+  padding-bottom: 0.5rem;
+}
+/* Dragging to scroll the rotated lobby must not start a text selection
+   or long-press callout; form fields stay editable/selectable. */
+.fake-landscape {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+.fake-landscape input,
+.fake-landscape textarea {
+  -webkit-user-select: text;
+  user-select: text;
+}

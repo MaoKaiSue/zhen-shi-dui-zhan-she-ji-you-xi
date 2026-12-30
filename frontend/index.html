@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>真實對戰射擊遊戲</title>
+    <!-- 伺服器網址設定：部署 Render 後改 config.js 裡的那一行即可，
+         不用重新 build 前端。 -->
+    <script src="./config.js"></script>
+  </head>
+  <body style="margin: 0; background: #0b0f14; color: #eef4fa; font-family: system-ui, 'PingFang TC', 'Microsoft JhengHei', sans-serif">
+    <div id="root">
+      <!-- 載入中畫面：React 接手前先顯示，避免慢速手機看到一片黑。 -->
+      <div style="min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; text-align: center; padding: 24px">
+        <p style="margin: 0; font-size: 28px; font-weight: 900; letter-spacing: 0.08em">真實對戰射擊</p>
+        <p style="margin: 0; font-size: 15px; color: #93a5b8">載入中，請稍等…</p>
+      </div>
+    </div>
+    <script type="module" src="./src/main.tsx"></script>
+  </body>
+</html>

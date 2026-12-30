@@ -1,0 +1,21 @@
+# Render Blueprint：真實對戰射擊遊戲伺服器（免費版）
+# 用法：把整個資料夾推上 GitHub 後，在 Render 選 New > Blueprint，
+# 連結這個 repo，Render 會讀這份檔案自動建好服務。
+# 免費版閒置 15 分鐘會睡著，首次喚醒約 1 分鐘；遊戲中前端持續輪詢，
+# 不會睡著。房間資料放記憶體，睡著後房間消失（臨時局，本來就不需要保存）。
+services:
+  - type: web
+    name: zhen-shi-dui-zhan-she-ji-you-xi
+    runtime: node
+    plan: free
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # 上線後可改成只放行自己的 GitHub Pages，例如
+      # https://maokaisue.github.io（不含路徑）。預設 * 方便先測試。
+      - key: ALLOWED_ORIGINS
+        value: "*"
