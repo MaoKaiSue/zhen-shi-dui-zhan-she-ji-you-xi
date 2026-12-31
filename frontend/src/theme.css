@@ -42,6 +42,13 @@
   --danger: #ef4444;
 }
 
+/* Fullscreen surface paints the game background, never a black void,
+   even while the camera feed is still starting. */
+:fullscreen,
+:-webkit-full-screen {
+  background: var(--bg);
+}
+
 body {
   background: var(--bg);
   color: var(--text);

@@ -408,16 +408,18 @@ const vibrate = (pattern: number | number[]) => {
 };
 
 // ---------- landscape (橫放) ----------
-// Simulated landscape, deliberately NOT fullscreen + orientation lock: this
-// game runs inside an embedded phone webview, where requestFullscreen /
-// screen.orientation.lock hang, get denied, or wedge the surface into a
-// frozen black screen — repeatedly, even with timeouts around them. So the
-// landscape button never touches those APIs. It rotates the whole game UI
-// 90 degrees with a CSS transform instead: the switch is instant, cannot
-// hang, and works even when the phone's auto-rotate is off. The player then
-// physically turns the phone to match. If the OS does rotate on its own
-// (auto-rotate on), the real landscape viewport takes over and the simulated
-// rotation switches itself off.
+// Simulated landscape, deliberately NOT orientation lock: this game also
+// runs inside an embedded phone webview, where screen.orientation.lock
+// hangs, gets denied, or wedges the surface into a frozen black screen.
+// So the landscape button never touches that API. It rotates the whole
+// game UI 90 degrees with a CSS transform instead: the switch is instant,
+// cannot hang, and works even when the phone's auto-rotate is off. The
+// player then physically turns the phone to match. If the OS does rotate
+// on its own (auto-rotate on), the real landscape viewport takes over and
+// the simulated rotation switches itself off. Fullscreen (below) is a
+// separate, optional button for playing in a real browser, where the
+// browser toolbar eats the screen; it never locks orientation either, so
+// the two features cannot wedge each other.
 type LandscapeDir = 0 | 1 | -1; // 0 = portrait, 1 = rotate CW, -1 = rotate CCW
 let landscapeDir: LandscapeDir = 0;
 const landscapeListeners = new Set<() => void>();
@@ -548,6 +550,216 @@ function LandscapeButton({ className, label = "📱 橫放" }: { className?: str
         </button>
       )}
     </span>
+  );
+}
+
+// ---------- fullscreen (全螢幕) ----------
+// For playing in a phone browser, where the address/tool bar eats a strip
+// of the game. Hard rules learned from the earlier black-screen wedges:
+//  - NEVER screen.orientation.lock (that is what froze); fullscreen here
+//    only hides the browser chrome, 橫放 above handles rotation alone.
+//  - Every step is timeout-raced and caught: if the request hangs, is
+//    denied (embedded webview, iframe without permission), or the API
+//    does not exist at all (iPhone Safari has no element fullscreen),
+//    the game keeps running exactly as before and a hint explains the
+//    加入主畫面 route instead. Nothing here can block or blank the UI.
+//  - State comes from fullscreenchange, so leaving via the browser's own
+//    gesture/button also flips our button back to 全螢幕.
+type FsDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitFullscreenEnabled?: boolean;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+type FsElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+function fsElement(): Element | null {
+  const d = document as FsDocument;
+  return document.fullscreenElement ?? d.webkitFullscreenElement ?? null;
+}
+
+/** Already chromeless: launched from the home screen / installed app. */
+function isStandaloneDisplay(): boolean {
+  try {
+    return (
+      window.matchMedia("(display-mode: fullscreen)").matches ||
+      window.matchMedia("(display-mode: standalone)").matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true
+    );
+  } catch {
+    return false;
+  }
+}
+
+let fsOn = false;
+const fsListeners = new Set<() => void>();
+function syncFullscreen() {
+  const on = fsElement() !== null;
+  if (on === fsOn) return;
+  fsOn = on;
+  fsListeners.forEach((fn) => fn());
+}
+function useFullscreen(): boolean {
+  return useSyncExternalStore(
+    (fn) => {
+      if (fsListeners.size === 0) {
+        document.addEventListener("fullscreenchange", syncFullscreen);
+        document.addEventListener("webkitfullscreenchange", syncFullscreen);
+      }
+      fsListeners.add(fn);
+      syncFullscreen();
+      return () => {
+        fsListeners.delete(fn);
+      };
+    },
+    () => fsOn,
+    () => false,
+  );
+}
+
+// One shared hint toast (rendered once in App): fullscreen failures must
+// explain themselves on whichever screen the button was pressed — home,
+// lobby, or mid-battle — without covering the crosshair for long.
+let fsToast = "";
+let fsToastTimer: ReturnType<typeof setTimeout> | undefined;
+const fsToastListeners = new Set<() => void>();
+function showFsToast(text: string) {
+  fsToast = text;
+  fsToastListeners.forEach((fn) => fn());
+  clearTimeout(fsToastTimer);
+  fsToastTimer = setTimeout(() => {
+    fsToast = "";
+    fsToastListeners.forEach((fn) => fn());
+  }, 6000);
+}
+function FullscreenToast() {
+  const msg = useSyncExternalStore(
+    (fn) => {
+      fsToastListeners.add(fn);
+      return () => {
+        fsToastListeners.delete(fn);
+      };
+    },
+    () => fsToast,
+    () => "",
+  );
+  if (!msg) return null;
+  return (
+    <div className="pointer-events-none fixed inset-x-0 bottom-24 z-[60] flex justify-center px-4">
+      <p
+        role="status"
+        className="max-w-md rounded-xl border border-amber-300/40 bg-black/90 px-4 py-3 text-center text-sm leading-relaxed font-bold text-amber-100 shadow-lg"
+      >
+        {msg}
+      </p>
+    </div>
+  );
+}
+
+const FS_HINT_HOME_SCREEN =
+  "這台裝置的瀏覽器不支援網頁全螢幕。點瀏覽器的分享／選單 →「加入主畫面」，再從主畫面開啟遊戲，就是全畫面了。";
+const FS_HINT_FAILED =
+  "全螢幕沒有成功（可能被瀏覽器擋下），畫面維持原樣。再按一次試試，或點分享／選單 →「加入主畫面」從主畫面開啟。";
+
+/** Race a possibly-hanging fullscreen promise against a deadline. */
+function fsWithTimeout(p: Promise<void> | void, ms: number): Promise<void> {
+  return Promise.race([
+    Promise.resolve(p),
+    new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  ]);
+}
+
+let fsBusy = false;
+async function toggleFullscreen() {
+  if (fsBusy) return;
+  const d = document as FsDocument;
+  // Exit path: same timeout/catch discipline; the browser's own exit
+  // gesture also works and syncs state via fullscreenchange.
+  if (fsElement()) {
+    fsBusy = true;
+    try {
+      await fsWithTimeout(
+        document.exitFullscreen ? document.exitFullscreen() : d.webkitExitFullscreen?.(),
+        2500,
+      );
+    } catch {
+      /* already out, or browser refused: state sync below tells truth */
+    } finally {
+      fsBusy = false;
+      syncFullscreen();
+    }
+    return;
+  }
+  if (isStandaloneDisplay()) {
+    showFsToast("已經是全畫面了 ✓（從主畫面開啟的）");
+    return;
+  }
+  const el = document.documentElement as FsElement;
+  const request = el.requestFullscreen
+    ? () => el.requestFullscreen()
+    : el.webkitRequestFullscreen
+      ? () => el.webkitRequestFullscreen?.()
+      : null;
+  if (!request || (document.fullscreenEnabled === false && !d.webkitFullscreenEnabled)) {
+    showFsToast(FS_HINT_HOME_SCREEN);
+    return;
+  }
+  fsBusy = true;
+  try {
+    await fsWithTimeout(request(), 3000);
+    // Some browsers resolve before fullscreenElement is set; give it a
+    // beat, then believe the element, not the promise.
+    if (!fsElement()) await new Promise((r) => setTimeout(r, 350));
+    syncFullscreen();
+    if (!fsElement()) showFsToast(FS_HINT_FAILED);
+  } catch {
+    showFsToast(FS_HINT_FAILED);
+  } finally {
+    fsBusy = false;
+    syncFullscreen();
+  }
+}
+
+function FullscreenButton({
+  className,
+  variant = "full",
+}: {
+  className?: string;
+  variant?: "full" | "short" | "round";
+}) {
+  const on = useFullscreen();
+  const label = on ? "退出全螢幕" : "全螢幕（隱藏瀏覽器工具列）";
+  if (variant === "round") {
+    return (
+      <button
+        type="button"
+        aria-label={label}
+        aria-pressed={on}
+        onClick={() => void toggleFullscreen()}
+        className={className}
+      >
+        <span className="text-lg leading-none">{on ? "🗗" : "⛶"}</span>
+        <span className="text-[10px] font-bold">{on ? "退出" : "全螢幕"}</span>
+      </button>
+    );
+  }
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      aria-pressed={on}
+      onClick={() => void toggleFullscreen()}
+      className={className}
+    >
+      {on
+        ? variant === "short"
+          ? "🗗 退出"
+          : "🗗 退出全螢幕"
+        : variant === "short"
+          ? "⛶ 全螢幕"
+          : "⛶ 全螢幕（隱藏工具列）"}
+    </button>
   );
 }
 
@@ -1935,12 +2147,16 @@ function Home({
         <p className="mt-2 text-sm text-[var(--dim)]">
           把手機橫放舉起，用鏡頭瞄準朋友開火。最多 16 人、每隊 8 人，爆頭直接陣亡！
         </p>
-        <div className="mt-3">
+        <div className="mt-3 flex flex-wrap items-stretch justify-center gap-2">
+          <FullscreenButton className="clip-tag bg-[var(--accent)] px-4 py-2.5 font-black text-[var(--on-accent)]" />
           <LandscapeButton
             label="📱 橫放（畫面直接轉橫向）"
             className="clip-tag border border-[var(--border)] bg-[var(--surface)] px-4 py-2.5 font-bold"
           />
         </div>
+        <p className="mt-2 text-xs text-[var(--dim)]">
+          用瀏覽器玩先按「⛶ 全螢幕」隱藏工具列，再按「橫放」把畫面轉橫向。
+        </p>
       </div>
 
       <div className="mb-4 grid grid-cols-2 gap-2" role="tablist" aria-label="建立或加入房間">
@@ -2112,7 +2328,7 @@ function Home({
         <h2 className="hud-font text-base font-bold text-[var(--text)]">玩法</h2>
         <p>1. 房主建立房間，把「房間代碼＋密碼」告訴朋友，大家同時輸入連線（最多 16 人，每隊 8 人）。</p>
         <p>2. 在大廳選槍（短槍／步槍／機槍各 5 款，子彈無限），全員按 OK 後倒數 5 秒開戰。</p>
-        <p>3. 開戰後按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：畫面會框出偵測到的人，把準星對準敵人身體按住開火就命中扣血，對準頭部圈圈就是爆頭、一擊陣亡。人物偵測在手機本機運作、影像不上傳；它分不清敵我與身分，打中誰由 GPS 方向輔助分辨（人多時請靠衣服顏色認隊友，別對隊友開槍）。偵測載入失敗時會自動退回 GPS＋羅盤判定。</p>
+        <p>3. 開戰前先按「⛶ 全螢幕」隱藏瀏覽器工具列，再按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：畫面會框出偵測到的人，把準星對準敵人身體按住開火就命中扣血，對準頭部圈圈就是爆頭、一擊陣亡。人物偵測在手機本機運作、影像不上傳；它分不清敵我與身分，打中誰由 GPS 方向輔助分辨（人多時請靠衣服顏色認隊友，別對隊友開槍）。偵測載入失敗時會自動退回 GPS＋羅盤判定。</p>
         <p>4. 每人 100 點血，你只能看到自己的血條，看不到敵人的。畫面上方顯示兩隊生存人數；一隊全滅或時間到生存多的一隊獲勝。</p>
         <p>5. 室內 GPS 不準時，中彈的人可按「申報中彈」誠實回報身體或爆頭。</p>
         <p>6. 🎙️ 同隊語音：在房間大廳開啟「隊伍語音」並允許麥克風，就能邊打邊跟隊友喊話，敵隊聽不到。不需同一個 Wi-Fi，戶外各自用行動數據（或有人分享熱點）也能通話。槍聲是真實錄音，遠處的槍聲會依距離變小聲、變悶，還能聽出方向。</p>
@@ -2432,11 +2648,15 @@ function Room({ code, playerId, initial, onLeave }: {
 
         {/* At the top, not the bottom: in simulated landscape the lobby
             is taller than the screen, so the way back to portrait must
-            be reachable without scrolling first. */}
-        <LandscapeButton
-          label="📱 橫放（畫面直接轉橫向）"
-          className="clip-tag mt-4 w-full border border-[var(--border)] bg-[var(--surface)] py-3.5 font-bold"
-        />
+            be reachable without scrolling first. Fullscreen sits beside
+            it: hide the browser toolbar before the battle starts. */}
+        <div className="mt-4 flex gap-2">
+          <FullscreenButton className="clip-tag flex-1 bg-[var(--accent)] py-3.5 font-black text-[var(--on-accent)]" />
+          <LandscapeButton
+            label="📱 橫放（畫面直接轉橫向）"
+            className="clip-tag flex-1 border border-[var(--border)] bg-[var(--surface)] py-3.5 font-bold"
+          />
+        </div>
 
         <div className="mt-5 grid grid-cols-1 gap-3 min-[560px]:grid-cols-2">
           {(["blue", "orange"] as Team[]).map((t) => (
@@ -2698,7 +2918,7 @@ function Room({ code, playerId, initial, onLeave }: {
       <div className="absolute inset-x-0 bottom-0 pb-safe">
         <div className="bottom-hud flex items-end justify-between gap-3 px-4 pb-4">
           <div className="min-w-0 flex-1">
-            <div className="mb-3 flex items-center gap-2">
+            <div className="mb-3 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 aria-label={`切換瞄準倍率，目前 ${zoom} 倍`}
@@ -2726,6 +2946,10 @@ function Room({ code, playerId, initial, onLeave }: {
                 <span className="text-[10px] font-bold">{voice.voiceOn ? (voice.muted ? "已靜音" : "語音中") : "語音"}</span>
               </button>
               <LandscapeButton className="h-14 rounded-full border-2 border-white/70 bg-black/55 px-3 font-bold text-white" />
+              <FullscreenButton
+                variant="round"
+                className="flex h-14 w-14 flex-col items-center justify-center rounded-full border-2 border-white/70 bg-black/55 text-white"
+              />
               <CamRotateButton className="h-14 rounded-full border-2 border-white/70 bg-black/55 px-3 font-bold text-white" />
             </div>
             <p className="hud-font text-lg font-black text-white drop-shadow">
@@ -3259,10 +3483,13 @@ function Practice({ onExit }: { onExit: () => void }) {
             練習也開了人物偵測：把鏡頭對著真人，畫面會框出人，準星對到身體／頭部開火會顯示偵測命中，可先單人驗證。
           </p>
         </div>
-        <LandscapeButton
-          label="📱 橫放（畫面直接轉橫向）"
-          className="clip-tag mb-4 w-full border border-[var(--border)] bg-[var(--surface)] py-3.5 text-lg font-bold"
-        />
+        <div className="mb-4 flex gap-2">
+          <FullscreenButton className="clip-tag flex-1 bg-[var(--accent)] py-3.5 text-lg font-black text-[var(--on-accent)]" />
+          <LandscapeButton
+            label="📱 橫放（畫面直接轉橫向）"
+            className="clip-tag flex-1 border border-[var(--border)] bg-[var(--surface)] py-3.5 text-lg font-bold"
+          />
+        </div>
         <WeaponPicker selectedId={weaponId} onSelect={(w) => { setWeaponId(w.id); playShot(w); }} />
         <button
           type="button"
@@ -3372,6 +3599,10 @@ function Practice({ onExit }: { onExit: () => void }) {
               歸中
             </button>
             <LandscapeButton className="clip-tag bg-white/15 px-2 py-2 text-sm font-bold whitespace-nowrap text-white backdrop-blur" />
+            <FullscreenButton
+              variant="short"
+              className="clip-tag bg-white/15 px-2 py-2 text-sm font-bold whitespace-nowrap text-white backdrop-blur"
+            />
             <CamRotateButton className="clip-tag bg-white/15 px-2 py-2 text-sm font-bold whitespace-nowrap text-white backdrop-blur" />
             <button
               type="button"
@@ -3549,11 +3780,18 @@ export function App() {
     onResize();
     window.addEventListener("resize", onResize);
     window.addEventListener("orientationchange", onResize);
+    // Entering/leaving fullscreen resizes the viewport; re-measure the
+    // visible rect explicitly too, in case a browser fires this before
+    // (or without) a resize, so the rotated surface refits at once.
+    document.addEventListener("fullscreenchange", onResize);
+    document.addEventListener("webkitfullscreenchange", onResize);
     window.visualViewport?.addEventListener("resize", onResize);
     window.visualViewport?.addEventListener("scroll", onResize);
     return () => {
       window.removeEventListener("resize", onResize);
       window.removeEventListener("orientationchange", onResize);
+      document.removeEventListener("fullscreenchange", onResize);
+      document.removeEventListener("webkitfullscreenchange", onResize);
       window.visualViewport?.removeEventListener("resize", onResize);
       window.visualViewport?.removeEventListener("scroll", onResize);
     };
@@ -3625,6 +3863,7 @@ export function App() {
           onLeave={() => { setScreen("home"); setInitialState(null); }}
         />
       )}
+      <FullscreenToast />
     </div>
     </div>
   );
