@@ -7,7 +7,8 @@
 //   之後靠瀏覽器快取，不必每次重下載。
 // - 偵測節流到約 11 次/秒（慢手機自動降頻），不跟鏡頭 30fps 與 3D 槍搶資源。
 // - GPU delegate 優先，失敗自動退 CPU；整體載入失敗（沒網路、瀏覽器不支援）
-//   時 status = "error"，遊戲退回原本的 GPS＋羅盤命中判定，不會卡住。
+//   時 status = "error"，此時開火不會命中（必須偵測到真人才命中，沒有
+//   GPS 備援），畫面會提示按「重試偵測」。
 
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 
@@ -60,9 +61,11 @@ function loadLandmarker(): Promise<PoseLandmarkerLike> {
         baseOptions: { modelAssetPath: MODEL_URL, delegate },
         runningMode: "VIDEO",
         numPoses: 4,
-        minPoseDetectionConfidence: 0.45,
-        minPosePresenceConfidence: 0.45,
-        minTrackingConfidence: 0.45,
+        // 門檻拉高：寧可漏掉遠處小人影，也不要把牆壁、樹影誤判成人
+        // ——誤判的框會讓玩家對著空地開槍也命中。
+        minPoseDetectionConfidence: 0.6,
+        minPosePresenceConfidence: 0.6,
+        minTrackingConfidence: 0.55,
         outputSegmentationMasks: false,
       });
       try {
@@ -110,7 +113,7 @@ const CORE_POINTS = [NOSE, EAR_L, EAR_R, SHOULDER_L, SHOULDER_R, 13, 14, HIP_L, 
 function personBox(landmarks: Landmark[], frameW: number, frameH: number): PersonBox | null {
   const px = (i: number): { x: number; y: number } | null => {
     const lm = landmarks[i];
-    if (!lm || (lm.visibility !== undefined && lm.visibility < 0.35)) return null;
+    if (!lm || (lm.visibility !== undefined && lm.visibility < 0.5)) return null;
     return { x: lm.x * frameW, y: lm.y * frameH };
   };
   const core = CORE_POINTS.map(px).filter((p): p is { x: number; y: number } => p !== null);
@@ -118,13 +121,18 @@ function personBox(landmarks: Landmark[], frameW: number, frameH: number): Perso
   const shoulderR = px(SHOULDER_R);
   const hipL = px(HIP_L);
   const hipR = px(HIP_R);
-  if (core.length < 3 || (!shoulderL && !hipL)) return null;
+  // 至少要看到肩膀（雙肩，或單肩＋頭部點）才算人：只有零星骨架點的
+  // 多半是背景誤判，不畫框、也不能被打中。躲在掩體後只露出上半身的
+  // 人仍有肩膀＋頭，不受影響。
+  const headSeen = px(NOSE) !== null || px(EAR_L) !== null || px(EAR_R) !== null;
+  const shouldersSeen = (shoulderL !== null && shoulderR !== null) || ((shoulderL ?? shoulderR) !== null && headSeen);
+  if (core.length < 4 || !shouldersSeen) return null;
 
   const dist = (a: { x: number; y: number } | null, b: { x: number; y: number } | null) =>
     a && b ? Math.hypot(a.x - b.x, a.y - b.y) : 0;
   const shoulderW = dist(shoulderL, shoulderR);
   const hipW = dist(hipL, hipR);
-  const torsoW = Math.max(shoulderW, hipW * 1.3, frameW * 0.04);
+  const torsoW = Math.max(shoulderW, hipW * 1.3, frameW * 0.025);
 
   // 頭部中心：鼻子優先，其次雙耳中點，再不行用肩膀中點往上推。
   const nose = px(NOSE);
@@ -153,8 +161,8 @@ function personBox(landmarks: Landmark[], frameW: number, frameH: number): Perso
   const torsoCx = shoulderMid?.x ?? (Math.min(...xs) + Math.max(...xs)) / 2;
   // 身體半寬以軀幹為準，手臂張開不該讓旁邊的空地也算命中。
   const halfW = Math.min(
-    Math.max(torsoW * 0.95, frameW * 0.045),
-    Math.max((Math.max(...xs) - Math.min(...xs)) / 2, torsoW * 0.95),
+    Math.max(torsoW * 0.85, frameW * 0.02),
+    Math.max((Math.max(...xs) - Math.min(...xs)) / 2, torsoW * 0.85),
   );
   const box: PersonBox = {
     x0: torsoCx - halfW,
@@ -166,8 +174,9 @@ function personBox(landmarks: Landmark[], frameW: number, frameH: number): Perso
     headR,
     aim: null,
   };
-  // 太小的人影多半是遠處誤判；真的遠處敵人框高也至少約畫面 7%。
-  if (box.y1 - box.y0 < frameH * 0.07) return null;
+  // 太小的人影多半是遠處誤判（樹影、牆面紋理）；框高至少約畫面 10%
+  // 才算真人，太遠的人要靠近一點才打得到。
+  if (box.y1 - box.y0 < frameH * 0.1) return null;
 
   // 準星就是影格中心（object-cover 與縮放都以中心為基準，中心永遠對中心）。
   const aimX = frameW / 2;
@@ -303,6 +312,10 @@ export function usePersonDetection(
       .then((landmarker) => {
         if (cancelled) return;
         setStatus("ready");
+        // 瞄準連續確認：準星要在真人框內連續兩幀才算鎖定，單幀閃現的
+        // 誤判（樹影晃動等）開槍不會命中。代價是鎖定慢約 0.1 秒。
+        let aimStreakZone: PersonAimZone | null = null;
+        let aimStreak = 0;
         const tick = () => {
           if (cancelled) return;
           const startedAt = performance.now();
@@ -331,10 +344,20 @@ export function usePersonDetection(
               const detectMs = performance.now() - startedAt;
               // 慢手機自動降頻：偵測本身越久，間隔拉越長，畫面不被拖住。
               const periodMs = Math.min(240, Math.max(90, detectMs * 1.8));
-              aimRef.current = aimed?.aim
-                ? { zone: aimed.aim, at: Date.now(), validMs: Math.max(360, periodMs * 2.2) }
+              const rawZone = aimed?.aim ?? null;
+              if (rawZone !== null && rawZone === aimStreakZone) aimStreak += 1;
+              else {
+                aimStreakZone = rawZone;
+                aimStreak = rawZone === null ? 0 : 1;
+              }
+              const confirmedZone = aimStreak >= 2 ? rawZone : null;
+              // 框的顏色也跟著確認結果走：只有已確認鎖定的那個人變橘／紅，
+              // 未確認的框維持藍色，不誤導開火。
+              for (const b of boxes) b.aim = b === aimed ? confirmedZone : null;
+              aimRef.current = confirmedZone
+                ? { zone: confirmedZone, at: Date.now(), validMs: Math.max(280, periodMs * 1.6) }
                 : null;
-              setAimZone((z) => (z === (aimed?.aim ?? null) ? z : (aimed?.aim ?? null)));
+              setAimZone((z) => (z === confirmedZone ? z : confirmedZone));
               setPeopleCount((n) => (n === boxes.length ? n : boxes.length));
               const canvas = canvasRef.current;
               if (canvas) drawBoxes(canvas, video, boxes);
@@ -353,7 +376,7 @@ export function usePersonDetection(
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        console.warn("person detection unavailable, falling back to GPS aim", err);
+        console.warn("person detection unavailable; shots cannot hit until it loads", err);
         setStatus("error");
         clearAim();
       });

@@ -2328,7 +2328,7 @@ function Home({
         <h2 className="hud-font text-base font-bold text-[var(--text)]">玩法</h2>
         <p>1. 房主建立房間，把「房間代碼＋密碼」告訴朋友，大家同時輸入連線（最多 16 人，每隊 8 人）。</p>
         <p>2. 在大廳選槍（短槍／步槍／機槍各 5 款，子彈無限），全員按 OK 後倒數 5 秒開戰。</p>
-        <p>3. 開戰前先按「⛶ 全螢幕」隱藏瀏覽器工具列，再按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：畫面會框出偵測到的人，把準星對準敵人身體按住開火就命中扣血，對準頭部圈圈就是爆頭、一擊陣亡。人物偵測在手機本機運作、影像不上傳；它分不清敵我與身分，打中誰由 GPS 方向輔助分辨（人多時請靠衣服顏色認隊友，別對隊友開槍）。偵測載入失敗時會自動退回 GPS＋羅盤判定。</p>
+        <p>3. 開戰前先按「⛶ 全螢幕」隱藏瀏覽器工具列，再按「橫放」（畫面會直接轉成橫向，再把手機橫著拿），鏡頭就是你的瞄準鏡：畫面會框出偵測到的人，把準星對準敵人身體按住開火就命中扣血，對準頭部圈圈就是爆頭、一擊陣亡。人物偵測在手機本機運作、影像不上傳；必須準星落在偵測到的真人框內才命中，沒看到人開槍不會扣血，躲在掩體後的人打不到。它分不清敵我與身分，打中誰由 GPS 方向輔助分辨（人多時請靠衣服顏色認隊友，別對隊友開槍）。偵測載入失敗時開火不會命中，請按「重試偵測」並確認網路。</p>
         <p>4. 每人 100 點血，你只能看到自己的血條，看不到敵人的。畫面上方顯示兩隊生存人數；一隊全滅或時間到生存多的一隊獲勝。</p>
         <p>5. 室內 GPS 不準時，中彈的人可按「申報中彈」誠實回報身體或爆頭。</p>
         <p>6. 🎙️ 同隊語音：在房間大廳開啟「隊伍語音」並允許麥克風，就能邊打邊跟隊友喊話，敵隊聽不到。不需同一個 Wi-Fi，戶外各自用行動數據（或有人分享熱點）也能通話。槍聲是真實錄音，遠處的槍聲會依距離變小聲、變悶，還能聽出方向。</p>
@@ -2426,6 +2426,7 @@ function Room({ code, playerId, initial, onLeave }: {
   const [hurtFlash, setHurtFlash] = useState(0);
   const holdingRef = useRef(false);
   const lastShotRef = useRef(0);
+  const noTargetAtRef = useRef(0);
   const popupId = useRef(0);
 
   const weapon = weaponById(me?.weaponId ?? "glock18");
@@ -2492,8 +2493,8 @@ function Room({ code, playerId, initial, onLeave }: {
     setRecoil(7);
     setTimeout(() => { setFlash(false); setRecoil(0); }, 70);
     const pos = sensors.posRef.current;
-    // 準星當下對著偵測到的人就把結果一起送出，伺服器直接判定命中扣血；
-    // 沒對到人則不送，退回 GPS＋羅盤判定。
+    // 準星當下落在偵測到的真人框內才把結果送出、伺服器才判定命中；
+    // 沒偵測到真人伺服器一律回 noTarget 不扣血（槍聲仍會記錄）。
     const detected = currentAim(detect.aimRef);
     void api
       .fire({
@@ -2520,12 +2521,16 @@ function Room({ code, playerId, initial, onLeave }: {
           void queryClient.invalidateQueries({ queryKey: ["room", code] });
         } else if (r.result === "friendly") {
           pushPopup(`那是隊友 ${r.targetName ?? ""}，別開槍！`, "#4ade80");
-        } else if (r.result === "noPosition") {
-          setNotice(
-            detect.status === "ready"
-              ? "準星沒對到人，且定位/羅盤未就緒——把準星對準畫面框出的人再開火"
-              : "人物偵測未啟用、定位或羅盤未就緒，無法判定命中——請開啟定位，或用「申報中彈」玩法",
-          );
+        } else if (r.result === "noTarget") {
+          // 按住連發時每槍都回 noTarget，提示節流到約 1 秒一次。
+          const t = Date.now();
+          if (t - noTargetAtRef.current > 1000) {
+            noTargetAtRef.current = t;
+            pushPopup(
+              detect.status === "ready" ? "未偵測到目標" : "人物偵測未就緒，無法命中",
+              "#93a5b8",
+            );
+          }
         }
       })
       .catch(() => {});
@@ -2788,7 +2793,7 @@ function Room({ code, playerId, initial, onLeave }: {
             {detect.status === "ready"
               ? `👁 人物偵測中（畫面 ${detect.peopleCount} 人）`
               : detect.status === "error"
-                ? "👁 人物偵測載入失敗，用 GPS 判定"
+                ? "👁 人物偵測載入失敗，開火不會命中"
                 : "👁 人物偵測載入中…"}
           </span>
           {detect.status === "error" && (
@@ -2807,7 +2812,7 @@ function Room({ code, playerId, initial, onLeave }: {
             <button type="button" onClick={() => void sensors.requestCompass()} className="clip-tag bg-amber-400 px-4 py-2 font-bold text-black">
               {sensors.compassDenied
                 ? "陀螺儀/羅盤授權被拒，請到瀏覽器設定開啟動作感測"
-                : "點此啟用陀螺儀/羅盤（瞄準判定需要）"}
+                : "點此啟用陀螺儀/羅盤（分辨打中誰需要）"}
             </button>
           </div>
         )}

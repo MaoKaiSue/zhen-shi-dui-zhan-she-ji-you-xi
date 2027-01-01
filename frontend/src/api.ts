@@ -55,7 +55,7 @@ export interface RoomState {
 }
 
 interface FireResult {
-  result: "hit" | "headshot" | "kill" | "miss" | "friendly" | "noPosition" | "tooFast" | "notPlaying" | "dead";
+  result: "hit" | "headshot" | "kill" | "miss" | "friendly" | "noTarget" | "tooFast" | "notPlaying" | "dead";
   damage: number;
   targetName: string | null;
   distanceM: number | null;

@@ -445,9 +445,9 @@ const actions = {
     // 記錄這一槍：讓中彈申報能歸因、其他手機能聽到遠處槍聲。
     room.events = room.events.filter((e) => e.kind !== "shot" || e.createdAt >= now - 10000);
     addEvent(room, "shot", me.id);
-    // 人物偵測命中：手機本機偵測到準星對著畫面裡的人（detected=head/body），
-    // 這一槍一定打中扣血。GPS＋羅盤只用來分辨打中哪一位敵人，並避免把
-    // 明顯對準的隊友當敵人打。沒有定位時，剩一位敵人就是他，多人取第一位。
+    // 人物偵測命中：手機本機偵測到準星落在真人框內（detected=head/body）
+    // 才打中扣血。GPS＋羅盤只用來分辨打中哪一位敵人，並避免把明顯對準
+    // 的隊友當敵人打。沒有定位時，剩一位敵人就是他，多人取第一位。
     if (args.detected === "head" || args.detected === "body") {
       const players = playersOf(room);
       const enemies = players.filter((p) => p.team !== me.team && p.alive === 1);
@@ -481,6 +481,9 @@ const actions = {
           distanceM: Math.round(bestTeammate.dist),
         };
       }
+      // 有定位資料、但準星方向 35 度內沒有任何敵人：畫面裡的人不是
+      // 敵隊玩家（可能是隊友或路人），不扣任何人的血。
+      if (bestEnemy && bestEnemy.diff > 35) return { result: "noTarget", ...miss };
       const target = bestEnemy?.target ?? enemies[0];
       const headshot = args.detected === "head";
       const damage = headshot ? 100 : weapon.damage;
@@ -494,31 +497,11 @@ const actions = {
       };
     }
     if (args.detected !== undefined) fail("偵測資料格式錯誤");
-    // 沒偵測到人（或偵測未啟用）：原本的 GPS＋羅盤判定當備援。
-    if (lat === null || lng === null || heading === null) return { result: "noPosition", ...miss };
-    let best = null;
-    for (const p of playersOf(room)) {
-      if (p.team === me.team || p.alive !== 1) continue;
-      if (p.lat === null || p.lng === null || p.posAt === null) continue;
-      if (now - p.posAt > 20000) continue;
-      const dist = distanceM(lat, lng, p.lat, p.lng);
-      if (dist > weapon.rangeM || dist < 1) continue;
-      const diff = angleDiff(heading, bearingDeg(lat, lng, p.lat, p.lng));
-      if (diff > weapon.coneDeg) continue;
-      if (!best || diff < best.diff) best = { target: p, diff, dist };
-    }
-    if (!best) return { result: "miss", ...miss };
-    const headshot = best.diff <= weapon.headConeDeg;
-    // 爆頭傷害顯示 100，不洩漏對方實際剩餘血量。
-    const damage = headshot ? 100 : weapon.damage;
-    const { killed } = applyDamage(room, me, best.target, damage, headshot);
-    advanceState(room);
-    return {
-      result: headshot ? "headshot" : killed ? "kill" : "hit",
-      damage,
-      targetName: best.target.name,
-      distanceM: Math.round(best.dist),
-    };
+    // 未偵測到真人（準星不在任何真人框內，或偵測未載入）：一律不命中。
+    // 躲在掩體後、鏡頭看不到的人打不到——GPS＋羅盤不再單獨判定命中，
+    // 只在上面偵測命中時用來分辨打中哪一位敵人。這一槍仍有記錄，
+    // 其他手機聽得到槍聲，中彈申報也能歸因。
+    return { result: "noTarget", ...miss };
   },
 
   reportHit(args) {
